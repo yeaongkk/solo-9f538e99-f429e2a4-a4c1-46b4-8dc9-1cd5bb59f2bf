@@ -7,6 +7,18 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .quantize import (
+    INT16_MAX,
+    INT16_MIN,
+    INT32_MAX,
+    INT32_MIN,
+    MAX_SHIFT,
+    READING_MAX,
+    READING_MIN,
+    DecimalParseError,
+    parse_decimal,
+)
+
 FP32_MAX = 3.4028234663852886e38
 
 RoundOutcome = Literal[
@@ -262,3 +274,138 @@ class HealthResponse(BaseModel):
     status: str
     fp16_max: float
     retry_limits: RetryLimits
+
+
+# ---------------------------------------------------------------------------
+# Integer coefficient export / board trial
+# ---------------------------------------------------------------------------
+def _decimal_field(field_name: str, *, non_negative: bool = False) -> classmethod:
+    @field_validator(field_name)
+    @classmethod
+    def _validate(cls, value: str) -> str:
+        try:
+            decimal_value = parse_decimal(value, field=field_name)
+        except DecimalParseError as exc:
+            raise ValueError(str(exc)) from exc
+        if non_negative and decimal_value < 0:
+            raise ValueError(f"{field_name} must be zero or positive")
+        return value.strip()
+
+    return _validate  # type: ignore[return-value]
+
+
+class CoefficientExportRequest(BaseModel):
+    """Decimal model plus error budget and the reading interval to cover."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    slope: str = Field(
+        description="Original model slope as a plain decimal string, e.g. '1.25'."
+    )
+    intercept: str = Field(
+        description="Original model intercept as a plain decimal string."
+    )
+    error_limit: str = Field(
+        description="Maximum allowed absolute error, non-negative decimal string."
+    )
+    reading_min: int = Field(
+        ge=READING_MIN,
+        le=READING_MAX,
+        description="Lower bound (inclusive) of the converter reading interval.",
+    )
+    reading_max: int = Field(
+        ge=READING_MIN,
+        le=READING_MAX,
+        description="Upper bound (inclusive) of the converter reading interval.",
+    )
+
+    _slope_decimal = _decimal_field("slope")
+    _intercept_decimal = _decimal_field("intercept")
+    _limit_decimal = _decimal_field("error_limit", non_negative=True)
+
+    @model_validator(mode="after")
+    def _ordered_interval(self) -> "CoefficientExportRequest":
+        if self.reading_min > self.reading_max:
+            raise ValueError("reading_min must be <= reading_max")
+        return self
+
+
+class CoefficientPackage(BaseModel):
+    """The deployable integer coefficient package sent to the control board."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reading_min: int = Field(ge=READING_MIN, le=READING_MAX)
+    reading_max: int = Field(ge=READING_MIN, le=READING_MAX)
+    a: int = Field(
+        ge=INT16_MIN,
+        le=INT16_MAX,
+        description="Signed 16-bit multiply coefficient.",
+    )
+    b: int = Field(
+        ge=INT32_MIN,
+        le=INT32_MAX,
+        description="Signed 32-bit additive term.",
+    )
+    shift: int = Field(
+        ge=0,
+        le=MAX_SHIFT,
+        description="Arithmetic right-shift amount in bits (0..15).",
+    )
+
+    @model_validator(mode="after")
+    def _ordered_interval(self) -> "CoefficientPackage":
+        if self.reading_min > self.reading_max:
+            raise ValueError("reading_min must be <= reading_max")
+        return self
+
+
+class CoefficientExportResponse(BaseModel):
+    """A compliant package plus the achieved worst-case absolute error."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    package: CoefficientPackage
+    slope: str = Field(description="Echo of the requested decimal slope.")
+    intercept: str = Field(description="Echo of the requested decimal intercept.")
+    error_limit: str = Field(description="Echo of the requested error limit.")
+    max_abs_error: str = Field(
+        description="Largest absolute error actually achieved over the interval, "
+        "as an exact decimal string."
+    )
+    max_error_reading: int = Field(
+        ge=READING_MIN,
+        le=READING_MAX,
+        description="An integer reading at which max_abs_error is attained.",
+    )
+
+
+class CoefficientTrialRequest(BaseModel):
+    """One on-board trial: a coefficient package and a single integer reading."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    package: CoefficientPackage
+    reading: int = Field(
+        ge=READING_MIN,
+        le=READING_MAX,
+        description="Integer converter reading in the 0..4095 closed range.",
+    )
+
+
+class CoefficientTrialResponse(BaseModel):
+    """Result of evaluating one reading with the board's integer rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reading: int
+    accumulated: int = Field(
+        ge=INT32_MIN,
+        le=INT32_MAX,
+        description="The signed 32-bit A*x + B value before shifting.",
+    )
+    shift: int
+    output: int = Field(
+        description="Board output: arithmetic right shift of accumulated."
+    )
+    within_package_interval: bool

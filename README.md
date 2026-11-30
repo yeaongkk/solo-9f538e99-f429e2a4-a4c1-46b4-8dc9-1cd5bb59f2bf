@@ -5,6 +5,10 @@
 回报。父进程收齐两边回报后决定：正常更新、整轮丢弃并减半倍数重试、或回滚到
 原始训练状态。
 
+另外提供**整数系数下发**链路：把 `/train` 得到的十进制线性模型
+`y = slope*x + intercept` 转成只做整数运算的控制板系数包（有符号 16 位 `A`、
+有符号 32 位 `B`、0～15 位移位 `s`），并支持按板上规则对单个读数试算。
+
 ## 启动
 
 ```bash
@@ -82,16 +86,85 @@ python examples/rehearsal.py --base-url http://127.0.0.1:8000
 | `retention` | **实际留用**的样本清单（`reused` / `recomputed`）与重算点数；回滚时为空 |
 | `state_restored` | 是否原样返回了输入状态 |
 
+## 整数系数下发（`POST /coefficients/export`）
+
+控制板没有浮点单元，按下面的整数规则复现线性模型：
+
+```
+n = A * x + B        # 有符号 32 位乘加，A 为有符号 16 位、B 为有符号 32 位
+y = n >> s           # 算术（有符号）右移，s 取 0～15
+```
+
+导出请求把十进制模型、绝对误差上限和读数闭区间一起提交（系数与误差均为
+**十进制字符串**，不接受指数/NaN/无穷大）：
+
+```json
+{
+  "slope": "1.5",
+  "intercept": "0.25",
+  "error_limit": "0.6",
+  "reading_min": 0,
+  "reading_max": 4095
+}
+```
+
+服务端用 `decimal` 做**精确**运算，枚举移位 `s=0..15` 与全部 int16 `A`，对区间内
+**每个整数读数**同时保证：
+
+1. 乘加 `A*x + B` 落在有符号 32 位范围内（不溢出）；
+2. 板上输出 `(A*x + B) >> s` 与原十进制模型 `slope*x + intercept` 的绝对误差
+   不超过 `error_limit`。
+
+存在合规编码时返回一组系数包，并附**实际**最大绝对误差及取得该误差的某个读数：
+
+```json
+{
+  "package": {"reading_min": 0, "reading_max": 4095, "a": 3, "b": 1, "shift": 1},
+  "slope": "1.5",
+  "intercept": "0.25",
+  "error_limit": "0.6",
+  "max_abs_error": "0.25",
+  "max_error_reading": 0
+}
+```
+
+无合规编码时返回 **422** 并在 `detail` 说明原因，**不返回任何系数包**。搜索是
+完备的：报无解即表示在板上字长与移位范围内不存在满足两条硬约束的 `(A, B, s)`。
+
+### 板上试算（`POST /coefficients/trial`）
+
+提交一个系数包和单个整数读数，按板上规则返回移位前的乘加值与移位后输出：
+
+```json
+{
+  "package": {"reading_min": 0, "reading_max": 4095, "a": 3, "b": 1, "shift": 1},
+  "reading": 100
+}
+```
+
+- 读数超出转换器量程 `0..4095`、或不在系数包读数区间内 -> **422**；
+- `A*x + B` 超出有符号 32 位范围 -> **422**（乘加溢出）；
+- 正常时返回 `accumulated`（移位前）、`shift`、`output`（算术右移结果）。
+  负数右移按 floor 语义，例如 `-37 >> 1 == -19`。
+
+命令行演练：
+
+```bash
+python examples/coefficient_drill.py --base-url http://127.0.0.1:8000
+```
+
 ## 实现结构
 
 ```
 app/mathcore.py   纯 NumPy 数值核：FP32 梯度、scale→FP16、还原、样本加权平均、动量
 app/worker.py     两个常驻子进程（spawn）+ 父进程句柄；重试复用同一对进程
 app/training.py   协议编排：收齐回报、整轮丢弃、额度规划、重试、回滚
-app/schemas.py    Pydantic 请求/响应模型与校验
-app/main.py       FastAPI 路由（/train、/health、/docs）
-tests/            数值核单测 + 走真实子进程的 API 端到端测试
+app/quantize.py   整数定点核：十进制精确搜索 (A,B,s)、约束复核、板上 A*x+B 后算术右移
+app/schemas.py    Pydantic 请求/响应模型与校验（含系数导出/试算）
+app/main.py       FastAPI 路由（/train、/coefficients/export、/coefficients/trial、/health、/docs）
+tests/            数值核单测 + 走真实子进程的 API 端到端测试 + 定点搜索暴力枚举对拍
 examples/rehearsal.py  正常步、单边溢出重试、额度不足三种演练
+examples/coefficient_drill.py  系数导出、板上试算、无解与溢出报错演练
 ```
 
 ## 测试
@@ -100,3 +173,6 @@ examples/rehearsal.py  正常步、单边溢出重试、额度不足三种演练
 pip install -r requirements-dev.txt
 pytest -q
 ```
+
+定点搜索的单测包含一个独立的全量暴力枚举参考实现，在小区间上对所有
+`(shift, A, B)` 组合穷举，与求解器随机对拍，验证“有解不漏、无解不假”。
